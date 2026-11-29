@@ -35,11 +35,15 @@ import (
 	"log"
 	"math/rand"
 	"sync"
-	"time"
 
-	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/informers"
+	discoveryinformers "k8s.io/client-go/informers/discovery/v1"
 	"k8s.io/client-go/kubernetes"
+	discoverylisters "k8s.io/client-go/listers/discovery/v1"
+	"k8s.io/client-go/tools/cache"
 
 	"go-dovecot-director/pkg/pool"
 )
@@ -48,107 +52,145 @@ var (
 	errNoAvailableBackends = errors.New("no backends are available")
 )
 
-func New(clientset *kubernetes.Clientset, namespace, service string) (pool.Pool, error) {
-	return &serviceMonitor{
-		client:      clientset,
+func New(client kubernetes.Interface, namespace, service string) (pool.Pool, error) {
+	factory := informers.NewSharedInformerFactoryWithOptions(client, 0,
+		informers.WithNamespace(namespace),
+		informers.WithTweakListOptions(func(options *metav1.ListOptions) {
+			options.LabelSelector = labels.Set{
+				discoveryv1.LabelServiceName: service,
+			}.AsSelector().String()
+		}),
+	)
+
+	endpointSlices := factory.Discovery().V1().EndpointSlices()
+	typedInformer := endpointSlices.TypedInformer()
+
+	monitor := &serviceMonitor{
+		factory:     factory,
+		informer:    typedInformer,
+		lister:      endpointSlices.Lister(),
 		namespace:   namespace,
 		service:     service,
 		backendsmap: make(map[string]bool),
-	}, nil
+	}
+
+	registration, err := typedInformer.AddTypedEventHandler(
+		discoveryinformers.EndpointSliceHandlerFuncs{
+			AddFunc: func(*discoveryv1.EndpointSlice) {
+				monitor.rebuild()
+			},
+			UpdateFunc: func(*discoveryv1.EndpointSlice, *discoveryv1.EndpointSlice) {
+				monitor.rebuild()
+			},
+			DeleteFunc: func(discoveryinformers.DeletedEndpointSlice) {
+				monitor.rebuild()
+			},
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	monitor.registration = registration
+
+	return monitor, nil
 }
 
 type serviceMonitor struct {
-	client    *kubernetes.Clientset
-	namespace string
-	service   string
+	factory      informers.SharedInformerFactory
+	informer     discoveryinformers.EndpointSliceIndexInformer
+	lister       discoverylisters.EndpointSliceLister
+	registration cache.ResourceEventHandlerRegistration
+	namespace    string
+	service      string
 
-	lock         sync.Mutex
+	lock         sync.RWMutex
 	backendsmap  map[string]bool
 	backendslist []string
 }
 
-func (s *serviceMonitor) setAddresses(ep *corev1.Endpoints) {
+// rebuild recomputes the backend snapshot from the informer cache. It is only
+// called from the informer's event handler, which invokes handlers sequentially.
+func (s *serviceMonitor) rebuild() {
+	// The informer is already scoped to the namespace and service, but filter
+	// explicitly here as well so that rebuild is correct regardless of how the
+	// cache was populated.
+	slices, err := s.lister.EndpointSlices(s.namespace).List(labels.Set{
+		discoveryv1.LabelServiceName: s.service,
+	}.AsSelector())
+	if err != nil {
+		log.Print(err)
+
+		return
+	}
+
 	newmap := make(map[string]bool)
-	newlist := make([]string, 0, 5)
+	newlist := make([]string, 0, 8)
 
-	for sidx := range ep.Subsets {
-		subset := &ep.Subsets[sidx]
+	for _, slice := range slices {
+		switch slice.AddressType {
+		case discoveryv1.AddressTypeIPv4, discoveryv1.AddressTypeIPv6:
+		default:
+			// FQDN slices cannot be represented by the Endpoints API, and are
+			// not usable as backends by Dovecot.
+			continue
+		}
 
-		for aidx := range subset.Addresses {
-			address := &subset.Addresses[aidx]
+		for i := range slice.Endpoints {
+			endpoint := &slice.Endpoints[i]
 
-			newmap[address.IP] = true
-			newlist = append(newlist, address.IP)
+			// A nil Ready condition has to be interpreted as ready.
+			if endpoint.Conditions.Ready != nil && !*endpoint.Conditions.Ready {
+				continue
+			}
+
+			for _, address := range endpoint.Addresses {
+				if newmap[address] {
+					continue
+				}
+
+				newmap[address] = true
+				newlist = append(newlist, address)
+			}
 		}
 	}
 
 	s.lock.Lock()
-	defer s.lock.Unlock()
-
 	s.backendsmap = newmap
 	s.backendslist = newlist
-}
-
-func (s *serviceMonitor) getPool() (backends []string) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	return s.backendslist
+	s.lock.Unlock()
 }
 
 func (s *serviceMonitor) Run(ctx context.Context) {
-	for {
-		err := s.run(ctx)
+	s.factory.Start(ctx.Done())
 
-		select {
-		case <-ctx.Done():
-			return
-		default:
+	if !cache.WaitForCacheSync(ctx.Done(), s.informer.HasSynced, s.registration.HasSynced) {
+		if ctx.Err() == nil {
+			log.Print("Failed to sync endpointslices cache")
 		}
 
-		if err != nil {
-			log.Print(err)
-		}
-
-		time.Sleep(time.Second)
-	}
-}
-
-func (s *serviceMonitor) run(ctx context.Context) error {
-	endpointswatcher, err := s.client.CoreV1().Endpoints(s.namespace).Watch(ctx, metav1.SingleObject(metav1.ObjectMeta{
-		Namespace: s.namespace,
-		Name:      s.service,
-	}))
-	if err != nil {
-		return err
+		return
 	}
 
-	for ev := range endpointswatcher.ResultChan() {
-		if ep, ok := ev.Object.(*corev1.Endpoints); ok {
-			s.setAddresses(ep)
-		} else {
-			log.Fatalf("Received event for invalid object: %+v", ev)
-		}
-	}
-
-	return nil
+	<-ctx.Done()
 }
 
 // GetBackend returns a backend
 func (s *serviceMonitor) GetBackend(ctx context.Context) (string, error) {
-	backends := s.getPool()
+	s.lock.RLock()
+	defer s.lock.RUnlock()
 
-	if len(backends) == 0 {
+	if len(s.backendslist) == 0 {
 		return "", errNoAvailableBackends
 	}
 
-	return backends[rand.Intn(len(backends))], nil
+	return s.backendslist[rand.Intn(len(s.backendslist))], nil
 }
 
 // IsBackendAlive returns whether a given backend is available
 func (s *serviceMonitor) IsBackendAlive(ctx context.Context, backend string) (bool, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
+	s.lock.RLock()
+	defer s.lock.RUnlock()
 
 	return s.backendsmap[backend], nil
 }

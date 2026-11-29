@@ -1,6 +1,6 @@
 # go-dovecot-director
 
-A Dovecot Proxy helper to map users to different backends. This application monitors backends running in Kubernetes. Simply, ready PODs are considered as live backends. They are monitored through Kubernetes endpoints.
+A Dovecot Proxy helper to map users to different backends. This application monitors backends running in Kubernetes. Simply, ready PODs are considered as live backends. They are monitored through Kubernetes EndpointSlices.
 
 Mapping is stored in PostgreSQL.
 
@@ -24,7 +24,7 @@ Mappings expire after `MAPPING_EXPIRY` (default `1h`), and are renewed when less
 
 ### Kubernetes
 
-`go-dovecot-director` will monitor a kubernetes service, technically an endpoint only. Thus, the needed RBAC rules are minimal:
+`go-dovecot-director` will monitor a kubernetes service through its EndpointSlices. The EndpointSlices belonging to the service are selected using the `kubernetes.io/service-name` label, so the needed RBAC rules are minimal:
 
 ```yaml
 ---
@@ -39,9 +39,9 @@ metadata:
   name: go-dovecot-director
 rules:
   - apiGroups:
-      - ""
+      - discovery.k8s.io
     resources:
-      - endpoints
+      - endpointslices
     verbs:
       - get
       - list
